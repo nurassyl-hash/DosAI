@@ -1,0 +1,1037 @@
+# -*- coding: utf-8 -*-
+"""
+Unified Bot — UniGuide + PLNTAI (DosAI) with OpenAI GPT
+
+- /plants — распознавание растений по фото (OpenAI Vision)
+- /description — ботаническое описание (OpenAI text)
+- /proftest — RIASEC + вузы KZ
+- /quiz — Google Sheets quiz
+- /ebook — учебники
+- /chesslearn — шахматные темы -> видео
+- /universities — вузы по направлениям
+- /sumprograms — летние программы
+- /weather — погода
+- /motivation — цитата
+- /language — язык
+- /myid — chat_id
+- Voice: faster-whisper STT -> OpenAI -> gTTS (TTS)
+"""
+
+import os
+import io
+import time
+import uuid
+import random
+import logging
+import tempfile
+import base64
+from typing import Dict, List, Optional
+
+import requests
+import telebot
+from telebot import types
+
+from PIL import Image
+
+from faster_whisper import WhisperModel
+from gtts import gTTS
+from pydub import AudioSegment
+
+
+import gspread
+from google.oauth2.service_account import Credentials
+from openai import OpenAI
+
+
+
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "################################").strip()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "#################################################################").strip()
+OPENAI_MODEL_TEXT = os.getenv("OPENAI_MODEL_TEXT", "gpt-4o-mini").strip()
+OPENAI_MODEL_VISION = os.getenv("OPENAI_MODEL_VISION", "gpt-4o-mini").strip()
+
+DEFAULT_CITY = os.getenv("DEFAULT_CITY", "Almaty").strip()
+
+MIN_GPT_INTERVAL = float(os.getenv("MIN_GPT_INTERVAL", "1.2"))
+LAST_GPT_CALL_TS = 0.0
+
+# Google Sheets
+GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "#########################").strip()
+QUIZ_SHEET_NAME = os.getenv("QUIZ_SHEET_NAME", "#####").strip()
+GOOGLE_CREDS_JSON = os.getenv("GOOGLE_CREDS_JSON", "##############").strip()
+
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "##########").strip()
+
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("dosai")
+
+if not TOKEN or TOKEN == "PASTE_TELEGRAM_BOT_TOKEN_HERE":
+    raise RuntimeError("TELEGRAM_BOT_TOKEN is empty. Set it in environment variables.")
+
+if not OPENAI_API_KEY:
+    raise RuntimeError("OPENAI_API_KEY is empty. Set it in environment variables.")
+
+bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+# Whisper (локально)
+whisper_model = WhisperModel("base", device="cpu")
+
+
+# ================== LOCALIZATION ==================
+USER_LANG: Dict[int, str] = {}  # chat_id -> "kk"/"ru"/"en"
+
+def set_user_lang(cid: int, lang: str):
+    if lang in ("kk", "ru", "en"):
+        USER_LANG[cid] = lang
+
+def get_user_lang(cid: int) -> str:
+    return USER_LANG.get(cid, "kk")
+
+def L(cid: int, kk_text: str, ru_text: str, en_text: str) -> str:
+    lang = get_user_lang(cid)
+    if lang == "kk":
+        return kk_text
+    if lang == "en":
+        return en_text
+    return ru_text
+
+MESSAGES = {
+    "start": {
+        "kk": "Сәлем! Мен DosAI🤖\nМен – сіздің ең жақсы көмекшіңізмін!",
+        "ru": "Привет! Я DosAI🤖\nЯ ваш лучший помощник!",
+        "en": "Hi! I'm DosAI🤖\nI am your best assistant!"
+    },
+    "help": {
+        "kk": (
+            "📌 <b>Командалар:</b>\n"
+            "/plants — өсімдікті фото арқылы анықтау 🌿\n"
+            "/description — өсімдік туралы қысқаша мәлімет\n"
+            "/proftest — мамандық таңдауға арналған RIASEC тесті\n"
+            "/quiz — Google Sheets викторина\n"
+            "/ebook — 7–11 сыныпқа арналған оқулықтар\n"
+            "/chesslearn — шахмат тақырыптары ♟️ (видео)\n"
+            "/universities — бағыттар бойынша ЖОО тізімі\n"
+            "/sumprograms — жазғы бағдарламалар\n"
+            "/weather — ауа райы\n"
+            "/motivation — мотивациялық дәйексөз\n"
+            "/language — тілді таңдау\n"
+            "/myid — chat_id\n"
+        ),
+        "ru": (
+            "📌 <b>Команды:</b>\n"
+            "/plants — распознавание растений по фото 🌿\n"
+            "/description — ботаническая справка\n"
+            "/proftest — профориентационный тест (RIASEC)\n"
+            "/quiz — викторина из Google Sheets\n"
+            "/ebook — школьные учебники (7–11 класс)\n"
+            "/chesslearn — темы шахмат ♟️ (видео)\n"
+            "/universities — список вузов по направлениям\n"
+            "/sumprograms — летние программы\n"
+            "/weather — погода\n"
+            "/motivation — мотивационная цитата\n"
+            "/language — выбор языка\n"
+            "/myid — chat_id\n"
+        ),
+        "en": (
+            "📌 <b>Commands:</b>\n"
+            "/plants — plant recognition from photo 🌿\n"
+            "/description — botanical description\n"
+            "/proftest — career guidance test (RIASEC)\n"
+            "/quiz — Google Sheets quiz\n"
+            "/ebook — school textbooks (grades 7–11)\n"
+            "/chesslearn — chess topics ♟️ (videos)\n"
+            "/universities — universities by field\n"
+            "/sumprograms — summer programs\n"
+            "/weather — weather\n"
+            "/motivation — motivational quote\n"
+            "/language — choose language\n"
+            "/myid — chat_id\n"
+        )
+    }
+}
+
+def tr(cid: int, key: str) -> str:
+    lang = get_user_lang(cid)
+    return MESSAGES.get(key, {}).get(lang, MESSAGES.get(key, {}).get("ru", ""))
+
+
+# ================== MOTIVATION ==================
+MOTIVATION_QUOTES = {
+    "kk": [
+        "Тәртіп — мотивациядан күштірек.",
+        "Бүгінгі аз күш — ертеңгі үлкен нәтиже.",
+        "Жеңімпаз — берілмеген адам.",
+    ],
+    "ru": [
+        "Дисциплина сильнее мотивации.",
+        "Небольшое усилие сегодня — большой результат завтра.",
+        "Победитель — это тот, кто не сдался.",
+    ],
+    "en": [
+        "Discipline is stronger than motivation.",
+        "A small effort today means a big result tomorrow.",
+        "A winner is someone who never gives up.",
+    ]
+}
+
+
+# ================== CHESSLEARN DATA ==================
+CHESS_TOPICS = [
+    {"id": "1", "kk": "1-тақырып — Шахмат негіздері", "ru": "Тема 1 — Основы шахмат", "en": "Topic 1 — Chess basics", "url": "https://youtu.be/PASTE_LINK_1"},
+    {"id": "2", "kk": "2-тақырып — Вилка (Fork)", "ru": "Тема 2 — Вилка (Fork)", "en": "Topic 2 — Fork", "url": "https://youtu.be/PASTE_LINK_2"},
+    {"id": "3", "kk": "3-тақырып — Байлау (Pin)", "ru": "Тема 3 — Связка (Pin)", "en": "Topic 3 — Pin", "url": "https://youtu.be/PASTE_LINK_3"},
+]
+
+
+# ================== RATE LIMIT + ADMIN ==================
+def _can_call_ai() -> bool:
+    global LAST_GPT_CALL_TS
+    now = time.time()
+    if (now - LAST_GPT_CALL_TS) < MIN_GPT_INTERVAL:
+        return False
+    LAST_GPT_CALL_TS = now
+    return True
+
+def _notify_admin(text: str):
+    if ADMIN_CHAT_ID:
+        try:
+            bot.send_message(ADMIN_CHAT_ID, f"⚠️ <b>DosAI error</b>\n<pre>{text}</pre>")
+        except Exception:
+            pass
+
+
+# ================== OPENAI CORE ==================
+def _system_prompt_by_lang(cid: int) -> str:
+    lang = get_user_lang(cid)
+    if lang == "kk":
+        return "Сен Қазақстан оқушыларына арналған ақылды көмекшісің. Жауаптарыңды қарапайым қазақ тілінде жаз."
+    if lang == "en":
+        return "You are a smart assistant for school students in Kazakhstan. Answer in simple English."
+    return "Ты умный помощник для школьников. Отвечай просто и понятно на русском."
+
+def _vision_system_prompt(cid: int) -> str:
+    lang = get_user_lang(cid)
+    if lang == "kk":
+        return "Сен ботаникалық ассистентсің. Фотодағы өсімдікті анықтап, қысқаша сипаттама бер. Егер сенімсіз болсаң, 2-3 нұсқа бер."
+    if lang == "en":
+        return "You are a botanical assistant. Identify the plant from the photo and give a short description. If unsure, give 2-3 likely options."
+    return "Ты ботанический ассистент. Определи растение по фото и дай краткое описание. Если не уверен — предложи 2-3 варианта."
+
+def openai_text(prompt: str, cid: int) -> str:
+    if not _can_call_ai():
+        return L(cid, "Өте жиі сұрау 😅 Кейінірек көр.", "Слишком часто 😅 Попробуй позже.", "Too many requests 😅 Try later.")
+    try:
+        system = _system_prompt_by_lang(cid)
+        resp = client.chat.completions.create(
+            model=OPENAI_MODEL_TEXT,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.4,
+        )
+        out = (resp.choices[0].message.content or "").strip()
+        return out or L(cid, "Жауап бос шықты.", "Пустой ответ.", "Empty response.")
+    except Exception as e:
+        msg = repr(e)
+        logger.exception("OpenAI text error: %s", msg)
+        _notify_admin(msg)
+        return L(cid, "AI қатесі.", "Ошибка AI.", "AI error.")
+
+def _normalize_image(image_bytes: bytes) -> bytes:
+    """JPEG + resize до ~1536 по длинной стороне"""
+    try:
+        im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        max_side = 1536
+        w, h = im.size
+        scale = max_side / float(max(w, h))
+        if scale < 1.0:
+            im = im.resize((int(w * scale), int(h * scale)))
+        out = io.BytesIO()
+        im.save(out, format="JPEG", quality=85, optimize=True)
+        return out.getvalue()
+    except Exception:
+        return image_bytes
+
+def openai_photo(image_bytes: bytes, question: str, cid: int) -> str:
+    if not _can_call_ai():
+        return L(cid, "Өте жиі сұрау 😅 Кейінірек көр.", "Слишком часто 😅 Попробуй позже.", "Too many requests 😅 Try later.")
+    try:
+        system = _vision_system_prompt(cid)
+        image_bytes = _normalize_image(image_bytes)
+        b64 = base64.b64encode(image_bytes).decode("utf-8")
+        data_url = f"data:image/jpeg;base64,{b64}"
+
+        resp = client.chat.completions.create(
+            model=OPENAI_MODEL_VISION,
+            messages=[
+                {"role": "system", "content": system},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": question},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                },
+            ],
+            temperature=0.3,
+        )
+        out = (resp.choices[0].message.content or "").strip()
+        return out or L(cid, "Жауап бос шықты.", "Пустой ответ.", "Empty response.")
+    except Exception as e:
+        msg = repr(e)
+        logger.exception("OpenAI vision error: %s", msg)
+        _notify_admin(msg)
+        return L(cid, "AI қатесі.", "Ошибка AI.", "AI error.")
+
+
+# ================== TELEGRAM FILE DOWNLOAD ==================
+def download_telegram_file(file_path: str) -> Optional[bytes]:
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{file_path}"
+    try:
+        r = requests.get(url, timeout=25)
+        r.raise_for_status()
+        return r.content
+    except Exception as e:
+        logger.exception("download_telegram_file error: %r", e)
+        return None
+
+
+# ================== EBOOK ==================
+EBOOK_LINKS = {
+    "7": {"math": "https://okulyk.kz/7-class/#%D0%90%D0%BB%D0%B3%D0%B5%D0%B1%D1%80%D0%B0"},
+    "8": {"math": "https://okulyk.kz/8-class/#%D0%90%D0%BB%D0%B3%D0%B5%D0%B1%D1%80%D0%B0"},
+    "9": {"math": "https://okulyk.kz/9-class/#%D0%90%D0%BB%D0%B3%D0%B5%D0%B1%D1%80%D0%B0"},
+    "10": {"math": "https://okulyk.kz/10-class/#%D0%90%D0%BB%D0%B3%D0%B5%D0%B1%D1%80%D0%B0"},
+    "11": {"math": "https://okulyk.kz/11-class/#%D0%90%D0%BB%D0%B3%D0%B5%D0%B1%D1%80%D0%B0"},
+}
+EBOOK_SUBJECT_LABELS = {"math": "Математика/Math"}
+
+@bot.message_handler(commands=['ebook'])
+def ebook(m):
+    kb = types.InlineKeyboardMarkup(row_width=3)
+    kb.add(
+        types.InlineKeyboardButton("7 класс/сынып/class", callback_data="ebook_grade_7"),
+        types.InlineKeyboardButton("8 класс/сынып/class", callback_data="ebook_grade_8"),
+        types.InlineKeyboardButton("9 класс/сынып/class", callback_data="ebook_grade_9"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("10 класс/сынып/class", callback_data="ebook_grade_10"),
+        types.InlineKeyboardButton("11 класс/сынып/class", callback_data="ebook_grade_11"),
+    )
+    bot.send_message(m.chat.id, L(m.chat.id, "📚 Сыныпты таңда:", "📚 Выбери класс:", "📚 Choose a class:"), reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("ebook_grade_"))
+def ebook_select_grade(c):
+    grade = c.data.split("_")[-1]
+    if grade not in EBOOK_LINKS:
+        bot.answer_callback_query(c.id, L(c.message.chat.id, "Бұл сынып үшін мәлімет жоқ.", "Нет данных для этого класса.", "No data for this grade."))
+        return
+
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    for subj_key, link in EBOOK_LINKS[grade].items():
+        if not link:
+            continue
+        label = EBOOK_SUBJECT_LABELS.get(subj_key, subj_key)
+        kb.add(types.InlineKeyboardButton(label, callback_data=f"ebook_subj_{grade}_{subj_key}"))
+
+    kb.add(types.InlineKeyboardButton(L(c.message.chat.id, "⬅️ Сыныптарға қайту", "⬅️ Назад к классам", "⬅️ Back to grades"), callback_data="ebook_back_classes"))
+
+    bot.answer_callback_query(c.id)
+    bot.edit_message_text(
+        chat_id=c.message.chat.id,
+        message_id=c.message.message_id,
+        text=L(c.message.chat.id, f"{grade}-сынып. Пәнді таңда:", f"Класс {grade}. Выбери предмет:", f"Grade {grade}. Choose a subject:"),
+        reply_markup=kb
+    )
+
+@bot.callback_query_handler(func=lambda c: c.data == "ebook_back_classes")
+def ebook_back_classes(c):
+    bot.answer_callback_query(c.id)
+    ebook(c.message)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("ebook_subj_"))
+def ebook_select_subject(c):
+    _, _, grade, subj_key = c.data.split("_", 3)
+    link = EBOOK_LINKS.get(grade, {}).get(subj_key)
+    label = EBOOK_SUBJECT_LABELS.get(subj_key, subj_key)
+
+    if not link:
+        bot.answer_callback_query(c.id, L(c.message.chat.id, "Сілтеме әлі қосылған жоқ.", "Ссылка ещё не добавлена.", "Link not added yet."))
+        return
+
+    bot.answer_callback_query(c.id)
+    bot.send_message(
+        c.message.chat.id,
+        L(c.message.chat.id, f"📖 {label}, {grade}-сынып:\n{link}", f"📖 {label}, {grade} класс:\n{link}", f"📖 {label}, grade {grade}:\n{link}")
+    )
+
+
+# ================== CHESSLEARN ==================
+def chess_topic_title(cid: int, topic: dict) -> str:
+    lang = get_user_lang(cid)
+    return topic.get(lang, topic.get("ru", "Тема"))
+
+def chess_menu_kb(cid: int):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for t in CHESS_TOPICS:
+        kb.add(types.InlineKeyboardButton(chess_topic_title(cid, t), callback_data=f"chess_topic_{t['id']}"))
+    return kb
+
+def chess_back_kb(cid: int):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton(L(cid, "⬅️ Тақырыптарға қайту", "⬅️ Назад к темам", "⬅️ Back to topics"), callback_data="chess_back_topics"))
+    return kb
+
+@bot.message_handler(commands=['chesslearn'])
+def chesslearn_cmd(m):
+    bot.send_message(m.chat.id, L(m.chat.id, "♟️ Тақырыпты таңда:", "♟️ Выбери тему:", "♟️ Choose a topic:"), reply_markup=chess_menu_kb(m.chat.id))
+
+@bot.callback_query_handler(func=lambda c: c.data == "chess_back_topics")
+def chess_back_topics(c):
+    bot.answer_callback_query(c.id)
+    bot.edit_message_text(
+        chat_id=c.message.chat.id,
+        message_id=c.message.message_id,
+        text=L(c.message.chat.id, "♟️ Тақырыпты таңда:", "♟️ Выбери тему:", "♟️ Choose a topic:"),
+        reply_markup=chess_menu_kb(c.message.chat.id)
+    )
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("chess_topic_"))
+def chess_open_topic(c):
+    tid = c.data.split("chess_topic_", 1)[1]
+    topic = next((x for x in CHESS_TOPICS if x["id"] == tid), None)
+
+    if not topic:
+        bot.answer_callback_query(c.id, L(c.message.chat.id, "Тақырып табылмады", "Тема не найдена", "Topic not found"))
+        return
+
+    title = chess_topic_title(c.message.chat.id, topic)
+    url = topic.get("url", "").strip()
+
+    text = L(
+        c.message.chat.id,
+        f"♟️ <b>{title}</b>\n\n🎥 Видео:\n{url}",
+        f"♟️ <b>{title}</b>\n\n🎥 Видео:\n{url}",
+        f"♟️ <b>{title}</b>\n\n🎥 Video:\n{url}"
+    )
+
+    bot.answer_callback_query(c.id)
+    bot.edit_message_text(
+        chat_id=c.message.chat.id,
+        message_id=c.message.message_id,
+        text=text,
+        reply_markup=chess_back_kb(c.message.chat.id),
+        disable_web_page_preview=False
+    )
+
+
+# ================== PLANTS & DESCRIPTION ==================
+@bot.message_handler(commands=['plants'])
+def plants_cmd(m):
+    bot.send_message(
+        m.chat.id,
+        L(m.chat.id, "🌿 <b>PLNTAI</b>\nФотосын жібер (photo немесе file).",
+          "🌿 <b>PLNTAI</b>\nОтправь фото растения (как фото или как файл).",
+          "🌿 <b>PLNTAI</b>\nSend a plant photo (as photo or file).")
+    )
+
+@bot.message_handler(commands=['description'])
+def description_cmd(m):
+    bot.send_message(
+        m.chat.id,
+        L(m.chat.id, "📝 Өсімдік атауын жаз.", "📝 Напиши название растения.", "📝 Type the plant name.")
+    )
+
+@bot.message_handler(content_types=['photo'])
+def handle_photo(m):
+    bot.send_chat_action(m.chat.id, "typing")
+    try:
+        file_id = m.photo[-1].file_id
+        file_info = bot.get_file(file_id)
+        image_bytes = download_telegram_file(file_info.file_path)
+        if not image_bytes:
+            bot.send_message(m.chat.id, L(m.chat.id, "Файл жүктелмеді.", "Файл не скачался.", "Failed to download file."))
+            return
+
+        question = (m.caption or "").strip() or L(m.chat.id, "Бұл қандай өсімдік?", "Что это за растение?", "What plant is this?")
+        result = openai_photo(image_bytes, question, m.chat.id)
+        bot.send_message(m.chat.id, result)
+
+    except Exception as e:
+        err = f"handle_photo error: {repr(e)}"
+        logger.exception(err)
+        _notify_admin(err)
+        bot.send_message(m.chat.id, L(m.chat.id, "Қате болды.", "Произошла ошибка.", "An error occurred."))
+
+@bot.message_handler(content_types=['document'])
+def handle_document(m):
+    doc = m.document
+    mime = (doc.mime_type or "").lower()
+    if not mime.startswith("image/"):
+        return
+
+    bot.send_chat_action(m.chat.id, "typing")
+    try:
+        file_info = bot.get_file(doc.file_id)
+        image_bytes = download_telegram_file(file_info.file_path)
+        if not image_bytes:
+            bot.send_message(m.chat.id, L(m.chat.id, "Файл жүктелмеді.", "Файл не скачался.", "Failed to download file."))
+            return
+
+        question = (m.caption or "").strip() or L(m.chat.id, "Бұл қандай өсімдік?", "Что это за растение?", "What plant is this?")
+        result = openai_photo(image_bytes, question, m.chat.id)
+        bot.send_message(m.chat.id, result)
+
+    except Exception as e:
+        err = f"handle_document error: {repr(e)}"
+        logger.exception(err)
+        _notify_admin(err)
+        bot.send_message(m.chat.id, L(m.chat.id, "Қате болды.", "Произошла ошибка.", "An error occurred."))
+
+
+# ================== VOICE (Whisper STT + TTS) ==================
+def stt(ogg_path: str) -> str:
+    segments, _info = whisper_model.transcribe(ogg_path)
+    return " ".join(seg.text for seg in segments).strip()
+
+def _tts_lang(cid: int) -> str:
+    lang = get_user_lang(cid)
+    if lang == "kk":
+        return "kk"
+    if lang == "en":
+        return "en"
+    return "ru"
+
+def tts(text: str, lang_code: str) -> str:
+    mp3 = os.path.join(tempfile.gettempdir(), f"tts_{uuid.uuid4().hex}.mp3")
+    ogg = os.path.join(tempfile.gettempdir(), f"tts_{uuid.uuid4().hex}.ogg")
+    gTTS(text=text, lang=lang_code).save(mp3)
+    AudioSegment.from_mp3(mp3).export(ogg, format="ogg", codec="libopus")
+    try:
+        os.remove(mp3)
+    except Exception:
+        pass
+    return ogg
+
+@bot.message_handler(content_types=['voice'])
+def voice(m):
+    bot.send_chat_action(m.chat.id, "typing")
+    try:
+        file_info = bot.get_file(m.voice.file_id)
+        ogg_in = os.path.join(tempfile.gettempdir(), f"in_{uuid.uuid4().hex}.ogg")
+        audio_bytes = download_telegram_file(file_info.file_path)
+        if not audio_bytes:
+            bot.send_message(m.chat.id, L(m.chat.id, "Аудио жүктелмеді.", "Аудио не скачалось.", "Failed to download audio."))
+            return
+
+        with open(ogg_in, 'wb') as f:
+            f.write(audio_bytes)
+
+        text = stt(ogg_in)
+        try:
+            os.remove(ogg_in)
+        except Exception:
+            pass
+
+        reply = openai_text(text, m.chat.id)
+
+        out_lang = _tts_lang(m.chat.id)
+        ogg_out = tts(reply, out_lang)
+        with open(ogg_out, 'rb') as f:
+            bot.send_voice(
+                m.chat.id,
+                f,
+                caption=L(m.chat.id, f"📝 Танылды: {text}", f"📝 Распознано: {text}", f"📝 Recognized: {text}")
+            )
+        try:
+            os.remove(ogg_out)
+        except Exception:
+            pass
+
+    except Exception as e:
+        err = f"voice handler error: {repr(e)}"
+        logger.exception(err)
+        _notify_admin(err)
+        bot.send_message(m.chat.id, L(m.chat.id, "Қате болды.", "Произошла ошибка.", "An error occurred."))
+
+
+# ================== WEATHER ==================
+@bot.message_handler(commands=['weather'])
+def weather(m):
+    parts = m.text.split(maxsplit=1)
+    city = DEFAULT_CITY if len(parts) == 1 else parts[1].strip()
+    try:
+        w = requests.get(f"http://wttr.in/{city}?format=3", timeout=20).text
+        bot.send_message(m.chat.id, f"🌦 {w}")
+    except Exception as e:
+        logger.exception("Weather error: %r", e)
+        bot.send_message(m.chat.id, L(m.chat.id, "Погода қолжетімсіз.", "Погода недоступна.", "Weather is unavailable."))
+
+
+# ================== PROFTEXT (RIASEC) ==================
+TESTP_QUESTIONS = [
+    ("Технику жөндеуді жақсы көресің бе?", "R"),
+    ("Ғылыми нәрсені зерттеу қызық па?", "I"),
+    ("Дизайн, өнер ұнай ма?", "A"),
+    ("Адамдарға көмектескен ұнай ма?", "S"),
+    ("Бизнеске қызығасың ба?", "E"),
+    ("Құжаттар, тәртіп ұнай ма?", "C"),
+] * 2
+
+TESTP_DESC = {
+    "R": "Realistic — техника, өндіріс, агро",
+    "I": "Investigative — ғылым, аналитика, IT",
+    "A": "Artistic — дизайн, медиа, өнер",
+    "S": "Social — педагогика, медицина, психология",
+    "E": "Enterprising — бизнес, менеджмент",
+    "C": "Conventional — қаржы, құқық, әкімшілік",
+}
+
+RIASEC_UNIS = {
+    "R": ["Satbayev University", "ҚазҰАУ (KazNAU)", "ENU (L.N. Gumilyov)", "AUES (Energy Univ.)"],
+    "I": ["ҚазҰУ (KazNU)", "Назарбаев Университет (NU)", "Astana IT University (AITU)", "SDU University", "KazBTU"],
+    "A": ["Жүргенов атындағы өнер академиясы", "Қазақ ұлттық өнер университеті (ҚазҰӨУ)"],
+    "S": ["ҚазҰМУ (KazNMU)", "Абай атындағы ҚазҰПУ", "Karaganda Medical University", "Astana Medical University"],
+    "E": ["KIMEP", "Нархоз", "KazGUU (M. Narikbayev University)"],
+    "C": ["Нархоз", "KazGUU (M. Narikbayev University)", "ENU (Economics)"],
+}
+
+TESTP_STATE: Dict[int, dict] = {}
+
+@bot.message_handler(commands=['proftest'])
+def proftest(m):
+    TESTP_STATE[m.chat.id] = {"idx": 0, "score": {k: 0 for k in "RIASEC"}}
+    bot.send_message(m.chat.id, L(m.chat.id, "RIASEC тесті. Иә/Жоқ деп жауап бер.", "RIASEC тест. Отвечай Да/Нет.", "RIASEC test. Answer Yes/No."))
+    tp_send_next(m.chat.id)
+
+def tp_send_next(cid: int):
+    st = TESTP_STATE.get(cid)
+    if not st:
+        return
+    idx = st["idx"]
+    if idx >= len(TESTP_QUESTIONS):
+        tp_result(cid)
+        TESTP_STATE.pop(cid, None)
+        return
+
+    q, cat = TESTP_QUESTIONS[idx]
+    kb = types.InlineKeyboardMarkup()
+    kb.add(
+        types.InlineKeyboardButton(L(cid, "Иә", "Да", "Yes"), callback_data=f"tp|{cat}|1"),
+        types.InlineKeyboardButton(L(cid, "Жоқ", "Нет", "No"), callback_data=f"tp|{cat}|0"),
+    )
+    bot.send_message(
+        cid,
+        L(cid, f"Сұрақ {idx+1}/12:\n<b>{q}</b>", f"Вопрос {idx+1}/12:\n<b>{q}</b>", f"Question {idx+1}/12:\n<b>{q}</b>"),
+        reply_markup=kb
+    )
+
+def tp_result(cid: int):
+    st = TESTP_STATE[cid]
+    top = sorted(st["score"].items(), key=lambda x: x[1], reverse=True)[:2]
+
+    text = L(cid, "Топ-2 тип:\n", "Топ-2 тип:\n", "Top-2 types:\n")
+    for t, s in top:
+        text += f"{t}: {s} — {TESTP_DESC[t]}\n"
+
+    text += "\n🎓 " + L(cid, "Ұсынылатын ЖОО:", "Рекомендуемые вузы:", "Recommended universities:") + "\n"
+    used = set()
+    for t, _ in top:
+        for u in RIASEC_UNIS.get(t, []):
+            if u not in used:
+                used.add(u)
+                text += f"• {u}\n"
+
+    bot.send_message(cid, text)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("tp|"))
+def on_tp(c):
+    _, cat, v = c.data.split("|")
+    st = TESTP_STATE.get(c.message.chat.id)
+    if not st:
+        return
+    if v == "1":
+        st["score"][cat] += 1
+    st["idx"] += 1
+    bot.answer_callback_query(c.id)
+    bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, None)
+    tp_send_next(c.message.chat.id)
+
+
+# ================== UNIVERSITIES ==================
+UNIVERSITY_DIRECTIONS = {
+    "it": "IT / Computer Science",
+    "bio": "Biology / Biotech / Medicine",
+    "eng": "Engineering",
+    "econ": "Economics & Business",
+    "hum": "Humanities",
+}
+
+UNIVERSITIES = {
+    "it": [
+        {"name": "Astana IT University (AITU)", "location": "Астана", "url": "https://astanait.edu.kz"},
+        {"name": "Nazarbayev University", "location": "Астана", "url": "https://nu.edu.kz"},
+        {"name": "SDU University", "location": "Алматы обл.", "url": "https://sdu.edu.kz"},
+        {"name": "Kazakh-British Technical University (KazBTU)", "location": "Алматы", "url": "https://kbtu.edu.kz"},
+    ],
+    "bio": [
+        {"name": "ҚазҰУ (KazNU) — Biology", "location": "Алматы", "url": "https://www.kaznu.kz"},
+        {"name": "ҚазҰМУ (KazNMU) — Medicine", "location": "Алматы", "url": "https://kaznmu.kz"},
+        {"name": "Astana Medical University", "location": "Астана", "url": "https://amu.edu.kz"},
+        {"name": "Karaganda Medical University", "location": "Қарағанды", "url": "https://qmu.edu.kz"},
+    ],
+    "eng": [
+        {"name": "Satbayev University", "location": "Алматы", "url": "https://satbayev.university"},
+        {"name": "ENU (L.N. Gumilyov Eurasian National University)", "location": "Астана", "url": "https://enu.kz"},
+    ],
+    "econ": [
+        {"name": "KIMEP University", "location": "Алматы", "url": "https://kimep.kz"},
+        {"name": "Narxoz University", "location": "Алматы", "url": "https://narxoz.edu.kz"},
+        {"name": "Maqsut Narikbayev University (KazGUU)", "location": "Астана", "url": "https://kazguu.edu.kz"},
+    ],
+    "hum": [
+        {"name": "Абай атындағы ҚазҰПУ", "location": "Алматы", "url": "https://www.kaznpu.edu.kz"},
+        {"name": "ENU — Humanities", "location": "Астана", "url": "https://enu.kz"},
+    ],
+}
+
+def send_university_directions(chat_id: int):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    for key, label in UNIVERSITY_DIRECTIONS.items():
+        kb.add(types.InlineKeyboardButton(label, callback_data=f"uni_dir_{key}"))
+    bot.send_message(chat_id, L(chat_id, "🎓 Бағытты таңда:", "🎓 Выбери направление:", "🎓 Choose a field:"), reply_markup=kb)
+
+@bot.message_handler(commands=['universities'])
+def universities_cmd(m):
+    send_university_directions(m.chat.id)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("uni_dir_"))
+def universities_show_list(c):
+    dir_key = c.data.split("_", 2)[-1]
+    direction_name = UNIVERSITY_DIRECTIONS.get(dir_key, "Field")
+    unis = UNIVERSITIES.get(dir_key, [])
+    if not unis:
+        bot.answer_callback_query(c.id, L(c.message.chat.id, "Мәлімет жоқ.", "Нет данных.", "No data."))
+        return
+
+    header = L(c.message.chat.id, "🎓 Вуздар:", "🎓 Вузы:", "🎓 Universities:")
+    text = f"{header} <b>{direction_name}</b>\n\n"
+    for u in unis:
+        text += f"• <b>{u['name']}</b>\n  📍 {u['location']}\n  🌐 {u['url']}\n\n"
+
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton(L(c.message.chat.id, "⬅️ Артқа", "⬅️ Назад", "⬅️ Back"), callback_data="uni_back"))
+    bot.answer_callback_query(c.id)
+    bot.edit_message_text(chat_id=c.message.chat.id, message_id=c.message.message_id, text=text, reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data == "uni_back")
+def universities_back(c):
+    bot.answer_callback_query(c.id)
+    send_university_directions(c.message.chat.id)
+
+
+# ================== SUMMER PROGRAMS ==================
+SUMMER_DIRECTIONS = {
+    "stem": "STEM / Research",
+    "business": "Business / Econ",
+    "humanities": "Humanities",
+}
+
+SUMMER_PROGRAMS = {
+    "stem": [
+        {"name": "Summer Science Program (SSP)", "location": "USA", "url": "https://summerscience.org"},
+        {"name": "Research Science Institute (RSI)", "location": "MIT, USA", "url": "https://www.cee.org/programs/research-science-institute"},
+        {"name": "MITES Summer", "location": "MIT, USA", "url": "https://mites.mit.edu"},
+        {"name": "Imperial College London — Summer Schools", "location": "UK", "url": "https://www.imperial.ac.uk/study/visit/summer-schools/"},
+        {"name": "Oxford — UNIQ", "location": "UK", "url": "https://www.uniq.ox.ac.uk"},
+    ],
+    "business": [
+        {"name": "LSE Summer School", "location": "UK", "url": "https://www.lse.ac.uk/study-at-lse/summer-schools"},
+        {"name": "Oxford Summer Courses", "location": "UK", "url": "https://oxfordsummercourses.com"},
+        {"name": "Harvard Summer School (Economics)", "location": "USA", "url": "https://summer.harvard.edu"},
+    ],
+    "humanities": [
+        {"name": "Harvard Pre-College Program", "location": "USA", "url": "https://summer.harvard.edu"},
+        {"name": "Yale Young Global Scholars (YYGS)", "location": "USA", "url": "https://globalscholars.yale.edu"},
+        {"name": "Cambridge Summer Schools", "location": "UK", "url": "https://www.ice.cam.ac.uk/courses/summer-schools"},
+    ],
+}
+
+def send_summer_directions(chat_id: int):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for key, label in SUMMER_DIRECTIONS.items():
+        kb.add(types.InlineKeyboardButton(label, callback_data=f"sp_dir_{key}"))
+    bot.send_message(chat_id, L(chat_id, "🌞 Бағытты таңда:", "🌞 Выбери направление:", "🌞 Choose a field:"), reply_markup=kb)
+
+@bot.message_handler(commands=['sumprograms'])
+def summer_programs_cmd(m):
+    send_summer_directions(m.chat.id)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("sp_dir_"))
+def summer_programs_show_list(c):
+    dir_key = c.data.split("_", 2)[-1]
+    progs = SUMMER_PROGRAMS.get(dir_key, [])
+    if not progs:
+        bot.answer_callback_query(c.id, L(c.message.chat.id, "Бағдарлама жоқ.", "Программ нет.", "No programs."))
+        return
+
+    text = "🌞 " + L(c.message.chat.id, "Бағдарламалар:\n\n", "Программы:\n\n", "Programs:\n\n")
+    for p in progs:
+        text += f"• <b>{p['name']}</b>\n  📍 {p['location']}\n  🌐 {p['url']}\n\n"
+
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton(L(c.message.chat.id, "⬅️ Артқа", "⬅️ Назад", "⬅️ Back"), callback_data="sp_back"))
+
+    bot.answer_callback_query(c.id)
+    bot.edit_message_text(chat_id=c.message.chat.id, message_id=c.message.message_id, text=text, reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data == "sp_back")
+def summer_programs_back(c):
+    bot.answer_callback_query(c.id)
+    send_summer_directions(c.message.chat.id)
+
+
+# ================== QUIZ (Google Sheets) ==================
+# ✅ ЭТОТ БЛОК ОСТАВЛЕН КАК У ТЕБЯ (НЕ ТРОГАЮ)
+
+import json
+from pathlib import Path
+
+QUIZ_STATE: Dict[int, dict] = {}
+
+def _service_account_email_from_file(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("client_email", "")
+    except Exception:
+        return ""
+
+def _gs_client():
+    """
+    Robust Google Sheets auth:
+    - If GOOGLE_CREDS_JSON_CONTENT is set (JSON string) -> use it (no file needed)
+    - Else read GOOGLE_CREDS_JSON file located next to this .py file
+    """
+    scopes = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+
+    creds_json_content = os.getenv("GOOGLE_CREDS_JSON_CONTENT", "").strip()
+    if creds_json_content:
+        try:
+            info = json.loads(creds_json_content)
+        except Exception as e:
+            raise RuntimeError(f"GOOGLE_CREDS_JSON_CONTENT is not valid JSON: {e}")
+        creds = Credentials.from_service_account_info(info, scopes=scopes)
+        return gspread.authorize(creds)
+
+    base_dir = Path(__file__).resolve().parent
+    creds_path = (base_dir / GOOGLE_CREDS_JSON).resolve()
+
+    if not creds_path.exists():
+        raise FileNotFoundError(f"service_account.json not found at: {creds_path}")
+
+    creds = Credentials.from_service_account_file(str(creds_path), scopes=scopes)
+    return gspread.authorize(creds)
+
+def _load_quiz_rows() -> List[List[str]]:
+    """
+    Sheet format (header row + data):
+    Q | A | B | C | D | correct | explain(optional)
+    """
+    if not GOOGLE_SHEET_ID:
+        raise RuntimeError("GOOGLE_SHEET_ID is empty.")
+
+    gc = _gs_client()
+    sh = gc.open_by_key(GOOGLE_SHEET_ID)
+
+    try:
+        ws = sh.worksheet(QUIZ_SHEET_NAME)
+    except Exception:
+        titles = [w.title for w in sh.worksheets()]
+        raise RuntimeError(f"Worksheet '{QUIZ_SHEET_NAME}' not found. Available: {titles}")
+
+    values = ws.get_all_values()
+    if len(values) < 2:
+        return []
+    return values[1:]  # skip header
+
+def _pick_question(rows: List[List[str]]) -> Optional[dict]:
+    valid = []
+    for r in rows:
+        if len(r) >= 6 and (r[0] or "").strip():
+            valid.append(r)
+    if not valid:
+        return None
+
+    r = random.choice(valid)
+
+    q = (r[0] or "").strip()
+    A = (r[1] or "").strip() if len(r) > 1 else ""
+    B = (r[2] or "").strip() if len(r) > 2 else ""
+    C = (r[3] or "").strip() if len(r) > 3 else ""
+    D = (r[4] or "").strip() if len(r) > 4 else ""
+    correct = ((r[5] or "A").strip().upper()[:1])
+    explain = (r[6] or "").strip() if len(r) > 6 else ""
+
+    if correct not in ("A", "B", "C", "D"):
+        correct = "A"
+
+    return {"q": q, "A": A, "B": B, "C": C, "D": D, "correct": correct, "explain": explain}
+
+def _quiz_error_message(cid: int, e: Exception) -> str:
+    base_dir = Path(__file__).resolve().parent
+    creds_path = (base_dir / GOOGLE_CREDS_JSON).resolve()
+    sa_email = _service_account_email_from_file(str(creds_path)) if creds_path.exists() else ""
+
+    err = f"{type(e).__name__}: {e}"
+    hint = (
+        "✅ Тексер:\n"
+        "1) service_account.json .py файлы тұрған папкада ма?\n"
+        "2) Google Sheet share жасадың ба? (Viewer)\n"
+        "3) QUIZ_SHEET_NAME дұрыс па? (Sheet1/Лист1)\n"
+        "4) GOOGLE_SHEET_ID дұрыс па?\n"
+    )
+    if sa_email:
+        hint += f"\n📩 Share ету керек email:\n<code>{sa_email}</code>\n"
+
+    return L(
+        cid,
+        f"❌ <b>Quiz қатесі</b>\n<pre>{err}</pre>\n\n{hint}",
+        f"❌ <b>Ошибка Quiz</b>\n<pre>{err}</pre>\n\n{hint}",
+        f"❌ <b>Quiz error</b>\n<pre>{err}</pre>\n\n{hint}",
+    )
+
+def _send_quiz_question(cid: int):
+    try:
+        rows = _load_quiz_rows()
+        item = _pick_question(rows)
+
+        if not item:
+            bot.send_message(cid, L(
+                cid,
+                "❌ Quiz сұрақтары жоқ. Sheet-та кемінде 1 сұрақ болсын (Q,A,B,C,D,correct).",
+                "❌ Вопросов нет. Добавь хотя бы 1 строку (Q,A,B,C,D,correct).",
+                "❌ No questions. Add at least 1 row (Q,A,B,C,D,correct)."
+            ))
+            return
+
+        QUIZ_STATE[cid] = item
+
+        qtext = f"🧪 <b>Quiz</b>\n\n<b>{item['q']}</b>\n\n"
+        qtext += f"A) {item['A']}\nB) {item['B']}\nC) {item['C']}\nD) {item['D']}"
+
+        kb = types.InlineKeyboardMarkup(row_width=4)
+        kb.add(
+            types.InlineKeyboardButton("A", callback_data="quiz|A"),
+            types.InlineKeyboardButton("B", callback_data="quiz|B"),
+            types.InlineKeyboardButton("C", callback_data="quiz|C"),
+            types.InlineKeyboardButton("D", callback_data="quiz|D"),
+        )
+        kb.add(types.InlineKeyboardButton(L(cid, "Келесі ▶️", "Следующий ▶️", "Next ▶️"), callback_data="quiz|NEXT"))
+
+        bot.send_message(cid, qtext, reply_markup=kb)
+
+    except Exception as e:
+        logger.exception("quiz error: %r", e)
+        bot.send_message(cid, _quiz_error_message(cid, e))
+
+@bot.message_handler(commands=['quiz'])
+def quiz_cmd(m):
+    _send_quiz_question(m.chat.id)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("quiz|"))
+def quiz_answer(c):
+    cid = c.message.chat.id
+    action = c.data.split("|", 1)[1]
+
+    if action == "NEXT":
+        bot.answer_callback_query(c.id)
+        _send_quiz_question(cid)
+        return
+
+    item = QUIZ_STATE.get(cid)
+    if not item:
+        bot.answer_callback_query(c.id)
+        _send_quiz_question(cid)
+        return
+
+    correct = item["correct"]
+    ok = (action == correct)
+
+    if ok:
+        msg = L(cid, "✅ Дұрыс!", "✅ Верно!", "✅ Correct!")
+    else:
+        msg = L(
+            cid,
+            f"❌ Қате. Дұрыс жауап: {correct}",
+            f"❌ Неверно. Правильный ответ: {correct}",
+            f"❌ Wrong. Correct: {correct}",
+        )
+
+    if item.get("explain"):
+        msg += "\n\n" + L(cid, "Түсіндірме: ", "Пояснение: ", "Explanation: ") + item["explain"]
+
+    bot.answer_callback_query(c.id)
+    bot.send_message(cid, msg)
+
+
+# ================== OTHER COMMANDS ==================
+@bot.message_handler(commands=['motivation'])
+def mot(m):
+    lang = get_user_lang(m.chat.id)
+    bot.send_message(m.chat.id, random.choice(MOTIVATION_QUOTES.get(lang, MOTIVATION_QUOTES["ru"])))
+
+
+@bot.message_handler(commands=['language'])
+def lang_cmd(m):
+    kb = types.InlineKeyboardMarkup()
+    kb.add(
+        types.InlineKeyboardButton("🇰🇿 Қазақша", callback_data="lang|kk"),
+        types.InlineKeyboardButton("🇷🇺 Русский", callback_data="lang|ru"),
+        types.InlineKeyboardButton("🇬🇧 English", callback_data="lang|en")
+    )
+    bot.send_message(m.chat.id, L(m.chat.id, "Тілді таңда:", "Выбери язык:", "Choose a language:"), reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("lang|"))
+def on_lang(c):
+    lang_code = c.data.split("|")[1]
+    set_user_lang(c.message.chat.id, lang_code)
+    bot.answer_callback_query(c.id, L(c.message.chat.id, "Тіл өзгертілді", "Язык обновлён", "Language updated"))
+    bot.send_message(c.message.chat.id, L(c.message.chat.id, "Дайын ✅", "Готово ✅", "Done ✅"))
+
+@bot.message_handler(commands=['myid'])
+def myid(m):
+    bot.send_message(m.chat.id, f"chat_id: <code>{m.chat.id}</code>")
+
+@bot.message_handler(commands=['help'])
+def help_cmd(m):
+    bot.send_message(m.chat.id, tr(m.chat.id, "help"))
+
+@bot.message_handler(commands=['start'])
+def start_cmd(m):
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    kb.add(
+        "/plants", "/description",
+        "/proftest", "/quiz",
+        "/ebook", "/chesslearn",
+        "/universities", "/sumprograms",
+        "/weather", "/motivation",
+        "/language", "/myid"
+    )
+    bot.send_message(m.chat.id, tr(m.chat.id, "start"), reply_markup=kb)
+
+
+# ================== FALLBACK (ANY TEXT) ==================
+@bot.message_handler(func=lambda m: m.text and not m.text.startswith("/"))
+def fallback(m):
+    bot.send_chat_action(m.chat.id, "typing")
+    bot.send_message(m.chat.id, openai_text(m.text, m.chat.id))
+
+
+# ================== RUN ==================
+if __name__ == "__main__":
+    print("Unified OpenAI Bot running...")
+    bot.infinity_polling(skip_pending=True)
